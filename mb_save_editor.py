@@ -168,6 +168,7 @@ class Writer:
             self.parts.append(struct.pack('<i', len(enc)))
             self.parts.append(enc)
         elif k == 'raw': self.parts.append(bytes(v))
+        elif k == 'skill4': return
         elif k == 'group': return
         else: raise ValueError(f"Cannot write kind {k} at {n.path}")
 
@@ -613,6 +614,14 @@ class SaveParser:
                 if heur.children:
                     self.root.add(heur)
                     self.root.meta['heuristic_party_records'] = len(heur.children)
+        # Deep WFaS/OiM scanner adds conservative, offset-backed leaves for sections
+        # that the strict public-Warband parser cannot fully reach. These leaves are
+        # patchable in partial mode because they point to original byte offsets.
+        try:
+            self._add_deep_scanned_player_items(data)
+        except Exception:
+            pass
+
         # Preserve any trailing/unknown bytes to avoid data loss on unknown variants.
         if self.r.tell() < len(data):
             trailing = data[self.r.tell():]
@@ -622,6 +631,131 @@ class SaveParser:
             if leaf.kind != 'raw':
                 leaf.meta['original_value'] = leaf.value
         return self.root
+
+    def _add_deep_scanned_player_items(self, data: bytes) -> None:
+        """Add offset-backed deep-scanned player troop fields to the normal node tree.
+
+        These nodes are intentionally conservative: every leaf has a real byte offset in
+        the original .sav and can be patched in partial-parser mode. Unknown note bodies
+        and post-equipment bytes stay outside this synthetic group.
+        """
+        sc = DeepScanner(data, self.db)
+        off_count = sc.find_troop_section()
+        player = sc.parse_player_troop_record()
+        if off_count is None or not player or not player.inventory:
+            return
+        p = off_count + 4
+        grp = Node('deep_scanned_player_troop')
+        grp.meta['scan_note'] = player.note
+        grp.add(Node('num_slots', 'i32', player.slots_count, p, 4)); p += 4
+        slots = Node('slots')
+        for i in range(player.slots_count):
+            try:
+                slots.add(Node(f'{i:03d}_slot', 'i64', struct.unpack_from('<q', data, p)[0], p, 8))
+            except Exception:
+                break
+            p += 8
+        grp.add(slots)
+        attrs = Node('attributes')
+        for name, val in zip(['strength','agility','intelligence','charisma'], player.attrs):
+            attrs.add(Node(name, 'i32', val, p, 4)); p += 4
+        grp.add(attrs)
+        profs = Node('proficiencies')
+        for name, val in zip(['one_handed','two_handed','polearms','archery','crossbows','throwing','firearms'], player.profs):
+            profs.add(Node(name, 'f32', val, p, 4)); p += 4
+        grp.add(profs)
+        skills = Node('skills_raw_uint32')
+        skill_word_nodes = []
+        for i, val in enumerate(player.skills_raw):
+            wn = Node(f'{i:03d}_skills_word', 'u32', val, p, 4)
+            skills.add(wn)
+            skill_word_nodes.append(wn)
+            p += 4
+        grp.add(skills)
+        decoded_skills = Node('skills_decoded')
+        for si, skill in enumerate(self.db.skills[:42]):
+            wi = si // 8
+            shift = (si % 8) * 4
+            if wi < len(skill_word_nodes):
+                val = (int(skill_word_nodes[wi].value) >> shift) & 0xF
+                sn = Node(f'{si:02d}_{skill.get("ident", "skill")}', 'skill4', val, skill_word_nodes[wi].offset, 4, meta={'word_node': skill_word_nodes[wi], 'bit_shift': shift, 'skill_index': si})
+                decoded_skills.add(sn)
+        grp.add(decoded_skills)
+        notes = Node('notes16_raw_layout')
+        for i in range(16):
+            note = Node(f'{i:02d}_note')
+            ln = sc.i32(p); note.add(Node('text_length', 'i32', ln, p, 4)); p += 4
+            if 0 <= ln <= 10000:
+                text_start = p
+                raw_text = data[p:p+ln]
+                try:
+                    text_val = raw_text.decode('utf-8')
+                except Exception:
+                    try:
+                        text_val = raw_text.decode('cp1250')
+                    except Exception:
+                        text_val = raw_text.decode('latin1', errors='replace')
+                note.add(Node('text', 'string', text_val, text_start-4, 4+ln))
+                p += ln
+            note.add(Node('value', 'i32', sc.i32(p), p, 4)); p += 4
+            note.add(Node('tableau_material_id', 'i32', sc.i32(p), p, 4)); p += 4
+            note.add(Node('available', 'bool1', bool(data[p]), p, 1)); p += 1
+            notes.add(note)
+        grp.add(notes)
+        grp.add(Node('flags', 'u64', struct.unpack_from('<Q', data, p)[0], p, 8)); p += 8
+        grp.add(Node('site_id_and_entry_no', 'i32', sc.i32(p), p, 4)); p += 4
+        for name in ['skill_points','attribute_points','proficiency_points','level']:
+            grp.add(Node(name, 'i32', sc.i32(p), p, 4)); p += 4
+        grp.add(Node('gold', 'u32', sc.u32(p), p, 4)); p += 4
+        grp.add(Node('experience', 'i32', sc.i32(p), p, 4)); p += 4
+        grp.add(Node('health', 'f32', sc.f32(p), p, 4)); p += 4
+        grp.add(Node('faction_id', 'i32', sc.i32(p), p, 4)); p += 4
+        inv = Node('inventory_items')
+        for i, it in enumerate(player.inventory):
+            item = Node(f'{i:03d}_item')
+            item.add(Node('item_kind_id', 'i32', it.kind_id, it.offset, 4))
+            item.add(Node('item_flags', 'i32', it.flags, it.offset + 4, 4))
+            inv.add(item)
+        grp.add(inv)
+        equip = Node('equipped_items')
+        for i, it in enumerate(player.equipped):
+            item = Node(f'{i:03d}_item')
+            item.add(Node('item_kind_id', 'i32', it.kind_id, it.offset, 4))
+            item.add(Node('item_flags', 'i32', it.flags, it.offset + 4, 4))
+            equip.add(item)
+        grp.add(equip)
+        # Continue after equipment with the remaining stable player-tail fields. These were
+        # omitted in earlier builds, which made the player record look shorter than it is.
+        tail_p = player.equipped[-1].offset + 8 if player.equipped else p
+        face_keys = Node('face_keys')
+        try:
+            for i in range(4):
+                face_keys.add(Node(str(i), 'u64', struct.unpack_from('<Q', data, tail_p)[0], tail_p, 8)); tail_p += 8
+            grp.add(face_keys)
+            renamed_val = sc.i32(tail_p)
+            renamed = Node('renamed', 'bool', bool(renamed_val), tail_p, 4, meta={'raw': renamed_val}); tail_p += 4
+            grp.add(renamed)
+            if renamed.value:
+                for nm in ['name','name_plural']:
+                    ln = sc.i32(tail_p)
+                    raw = data[tail_p+4:tail_p+4+ln]
+                    try:
+                        txt = raw.decode('utf-8')
+                    except Exception:
+                        try:
+                            txt = raw.decode('cp1250')
+                        except Exception:
+                            txt = raw.decode('latin1', errors='replace')
+                    grp.add(Node(nm, 'string', txt, tail_p, 4+ln)); tail_p += 4+ln
+            grp.add(Node('class_no', 'i32', sc.i32(tail_p), tail_p, 4)); tail_p += 4
+            # WFaS/OiM often has one or more padding bytes before the next troop. Keep visible.
+            next_probe = sc.find_next_troop_prefix(tail_p, tail_p + 32)
+            if next_probe and next_probe > tail_p:
+                raw = data[tail_p:next_probe]
+                grp.add(Node('post_troop_padding_raw', 'raw', raw, tail_p, len(raw)))
+        except Exception as e:
+            grp.meta['tail_parse_warning'] = str(e)
+        self.root.add(grp)
 
     def _read_module_bool(self, key: str, default: bool) -> bool:
         path = os.path.join(self.db.root, 'module.ini') if self.db.root else ''
@@ -853,6 +987,107 @@ class SaveParser:
         n.add(self.slots())
         return n
 
+    def _faction_expected_names(self, idx: int) -> List[str]:
+        if not (0 <= idx < len(self.db.factions)):
+            return []
+        obj = self.db.factions[idx]
+        names = []
+        for key in ('native_name', 'name'):
+            val = obj.get(key, '')
+            if val and val not in names:
+                names.append(str(val))
+        raw = obj.get('raw', '')
+        parts = raw.split()
+        fac_pos = next((k for k, tok in enumerate(parts) if tok.startswith('fac_')), -1)
+        if fac_pos >= 0 and fac_pos + 1 < len(parts):
+            val = clean_name(parts[fac_pos + 1])
+            if val and val not in names:
+                names.append(val)
+            val2 = parts[fac_pos + 1].replace('_', ' ')
+            if val2 and val2 not in names:
+                names.append(val2)
+        # Some TXT names are marked {!}; saves can keep or strip it depending on the engine path.
+        for val in list(names):
+            stripped = val.replace('{!}', '')
+            if stripped and stripped not in names:
+                names.append(stripped)
+        return names
+
+    def _peek_string_at(self, off: int, max_len: int = 256) -> Tuple[Optional[str], int]:
+        data = self.r.data
+        if off < 0 or off + 4 > len(data):
+            return None, off
+        ln = struct.unpack_from('<i', data, off)[0]
+        if ln < 0 or ln > max_len or off + 4 + ln > len(data):
+            return None, off
+        b = data[off + 4:off + 4 + ln]
+        for enc in ('utf-8', 'cp1250', 'latin1'):
+            try:
+                s = b.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        else:
+            return None, off
+        if any((ord(ch) < 32 and ch not in '\t\n\r') for ch in s):
+            return None, off
+        return s, off + 4 + ln
+
+    def _valid_faction_start_at(self, off: int, expected_idx: Optional[int] = None) -> Optional[Tuple[int, str, int]]:
+        data = self.r.data
+        nf = self.root.child_value('num_factions', len(self.db.factions)) if self.root else len(self.db.factions)
+        if off < 0 or off + 4 > len(data) or nf <= 0 or nf > 512:
+            return None
+        try:
+            slot_count = struct.unpack_from('<i', data, off)[0]
+        except Exception:
+            return None
+        if slot_count < 0 or slot_count > 512:
+            return None
+        pos = off + 4 + slot_count * 8
+        if pos + nf * 4 + 4 > len(data):
+            return None
+        for j in range(nf):
+            f = struct.unpack_from('<f', data, pos + j * 4)[0]
+            if not math.isfinite(f) or f < -2.5 or f > 2.5:
+                return None
+        name, end = self._peek_string_at(pos + nf * 4)
+        if name is None:
+            return None
+        if expected_idx is not None:
+            if name not in self._faction_expected_names(expected_idx):
+                return None
+        return slot_count, name, end
+
+    def _find_next_faction_start(self, start_pos: int, expected_idx: int) -> Optional[int]:
+        # Scan forward until a structurally valid faction record with the expected next name.
+        # This lets WFaS/OiM faction notes stay raw while relations/names remain editable.
+        limit = min(len(self.r.data) - 4, start_pos + 10000)
+        for off in range(max(0, start_pos), limit):
+            if self._valid_faction_start_at(off, expected_idx) is not None:
+                return off
+        return None
+
+    def _find_after_last_faction(self, start_pos: int) -> Optional[int]:
+        # After the last faction comes map_tracks: int count + count * 24 bytes, then
+        # party_templates count. Validate this using party_templates.txt length when possible.
+        expected_pt = len(self.db.party_templates)
+        data = self.r.data
+        limit = min(len(data) - 8, start_pos + 50000)
+        for off in range(max(0, start_pos), limit):
+            cnt = struct.unpack_from('<i', data, off)[0]
+            if cnt < 0 or cnt > 20000:
+                continue
+            pt_off = off + 4 + cnt * 24
+            if pt_off + 4 > len(data):
+                continue
+            pt_count = struct.unpack_from('<i', data, pt_off)[0]
+            if expected_pt and pt_count == expected_pt:
+                return off
+            if not expected_pt and 0 <= pt_count < 10000:
+                return off
+        return None
+
     def faction(self, i):
         name = self.db.factions[i]['ident'] if i < len(self.db.factions) else 'faction'
         n = Node(f'{i:04d}_{name}')
@@ -865,10 +1100,36 @@ class SaveParser:
             rels.add(self.node_f32(f'{j:04d}_{label}'))
         n.add(rels)
         n.add(self.node_string('name'))
+
+        # Warband public format stores renamed/color/unused/notes16 here.
+        # With Fire & Sword / Ogniem i Mieczem stores color + two i32 fields and a
+        # variant note/text block. Decode stable fields and preserve the variant block as raw.
+        variant_start = self.r.tell()
+        boundary = None
+        if i + 1 < nf:
+            boundary = self._find_next_faction_start(variant_start + 12, i + 1)
+        else:
+            boundary = self._find_after_last_faction(variant_start + 12)
+        if boundary is not None and boundary >= variant_start + 12:
+            n.add(self.node_u32('color'))
+            n.add(self.node_i32('unknown_wfas_1'))
+            n.add(self.node_i32('unknown_wfas_2'))
+            extra_len = boundary - self.r.tell()
+            if extra_len > 0:
+                extra_off = self.r.tell()
+                extra = self.r.raw(extra_len)
+                n.add(Node('wfas_faction_extra_raw', 'raw', extra, extra_off, extra_len, meta={'hex': extra[:64].hex()}))
+            self.r.pos = boundary
+            n.meta['layout'] = 'wfas_adaptive_raw_extra'
+            return n
+
+        # Fallback for ordinary Warband-compatible saves.
+        self.r.pos = variant_start
         n.add(self.node_bool('renamed'))
         n.add(self.node_u32('color'))
         n.add(self.node_i32('unused'))
         n.add(self.notes16())
+        n.meta['layout'] = 'warband_standard'
         return n
 
     def map_track(self, i):
@@ -1125,6 +1386,7 @@ class SaveParser:
 
 def render_value(n: Node, db: ModuleDB) -> str:
     if n.kind == 'f32': return f"{n.value:.6g}"
+    if n.kind == 'skill4': return str(n.value)
     if n.kind in ('bool','bool1'): return '1 / true' if n.value else '0 / false'
     if n.kind == 'string': return str(n.value)
     if n.kind == 'raw': return f"<{len(n.value)} bytes>"
@@ -1174,17 +1436,266 @@ def edit_parse(kind: str, text: str) -> Any:
     if kind == 'string': return text
     if kind in ('bool','bool1'):
         return text.strip().lower() in ('1','true','tak','yes','y')
+    if kind == 'skill4': return int(text.strip(), 0)
     if kind in ('i32','u32','i64','u64'):
         return int(text.strip(), 0)
     if kind == 'f32': return float(text.strip().replace(',', '.'))
     raise ValueError(f"Pole typu {kind} nie jest edytowalne")
+
+
+
+# ----------------------------- deep WFaS/OiM scanners -----------------------------
+
+@dataclass
+class DeepItem:
+    kind_id: int
+    flags: int
+    offset: int
+
+@dataclass
+class DeepTroopRecord:
+    index: int
+    offset: int
+    name: str
+    slots_width: int
+    slots_count: int
+    attrs: List[int]
+    profs: List[float]
+    skills_raw: List[int]
+    level: Optional[int] = None
+    gold: Optional[int] = None
+    experience: Optional[int] = None
+    health: Optional[float] = None
+    faction_id: Optional[int] = None
+    inventory: List[DeepItem] = field(default_factory=list)
+    equipped: List[DeepItem] = field(default_factory=list)
+    reliable: bool = False
+    note: str = ''
+
+class DeepScanner:
+    """Best-effort scanner for WFaS/OiM sections whose binary layout differs from public Warband.
+
+    It does not pretend unknown bytes are known. It exposes stable values with original offsets
+    and reports uncertain parts as scan notes. This is deliberately conservative for save safety.
+    """
+    def __init__(self, data: bytes, db: ModuleDB):
+        self.data = data
+        self.db = db
+
+    def i32(self, off: int) -> int:
+        return struct.unpack_from('<i', self.data, off)[0]
+    def u32(self, off: int) -> int:
+        return struct.unpack_from('<I', self.data, off)[0]
+    def f32(self, off: int) -> float:
+        return struct.unpack_from('<f', self.data, off)[0]
+
+    def find_i32_offsets(self, value: int, start: int = 0, limit: Optional[int] = None) -> List[int]:
+        pat = struct.pack('<i', value)
+        end = len(self.data) if limit is None else min(len(self.data), limit)
+        out: List[int] = []
+        pos = start
+        while pos < end:
+            p = self.data.find(pat, pos, end)
+            if p < 0:
+                break
+            out.append(p)
+            pos = p + 1
+        return out
+
+    def score_troop_section(self, off: int) -> int:
+        # off points at num_troops. Validate trp_player-like first record using the standard
+        # WFaS prefix: slots, attributes, proficiencies and skills. The player has recognizable
+        # attributes and proficiencies in normal ranges.
+        try:
+            if self.i32(off) != len(self.db.troops):
+                return 0
+            p = off + 4
+            slots = self.i32(p)
+            if not (0 <= slots <= 2048):
+                return 0
+            p8 = p + 4 + slots * 8
+            attrs = [self.i32(p8 + i*4) for i in range(4)]
+            profs = [self.f32(p8 + 16 + i*4) for i in range(7)]
+            score = 1
+            if all(0 <= a <= 100 for a in attrs): score += 10
+            if all(math.isfinite(x) and 0 <= x <= 1000 for x in profs): score += 10
+            if slots in (0, 1, 2, 7, 16, 256): score += 2
+            return score
+        except Exception:
+            return 0
+
+    def find_troop_section(self) -> Optional[int]:
+        best = (0, None)
+        for off in self.find_i32_offsets(len(self.db.troops), start=0x100000):
+            sc = self.score_troop_section(off)
+            if sc > best[0]:
+                best = (sc, off)
+        return best[1]
+
+    def parse_player_troop_record(self) -> Optional[DeepTroopRecord]:
+        off_count = self.find_troop_section()
+        if off_count is None or not self.db.troops:
+            return None
+        off = off_count + 4
+        try:
+            p = off
+            slots_count = self.i32(p); p += 4
+            slots_width = 8
+            p += slots_count * slots_width
+            attrs = [self.i32(p+i*4) for i in range(4)]; p += 16
+            profs = [self.f32(p+i*4) for i in range(7)]; p += 28
+            skills = [self.u32(p+i*4) for i in range(6)]; p += 24
+            # notes16 are standard here in the observed save: string, i32, i32, bool1
+            for _ in range(16):
+                ln = self.i32(p); p += 4
+                if ln < 0 or ln > 10000: raise ValueError('bad troop note length')
+                p += ln + 4 + 4 + 1
+            # stable hero fields
+            flags_off = p; p += 8
+            site_off = p; p += 4
+            skill_points_off = p; p += 4
+            attr_points_off = p; p += 4
+            prof_points_off = p; p += 4
+            level = self.i32(p); p += 4
+            gold = self.u32(p); p += 4
+            xp = self.i32(p); p += 4
+            hp = self.f32(p); p += 4
+            fac = self.i32(p); p += 4
+            inv: List[DeepItem] = []
+            for _ in range(96):
+                inv.append(DeepItem(self.i32(p), self.i32(p+4), p)); p += 8
+            eq: List[DeepItem] = []
+            for _ in range(10):
+                eq.append(DeepItem(self.i32(p), self.i32(p+4), p)); p += 8
+            name = self.db.troops[0].get('name') or self.db.troops[0].get('ident') or 'trp_player'
+            return DeepTroopRecord(0, off, name, slots_width, slots_count, attrs, profs, skills, level, gold, xp, hp, fac, inv, eq, True, f'num_troops offset=0x{off_count:X}')
+        except Exception as e:
+            return DeepTroopRecord(0, off, self.db.troops[0].get('name','trp_player'), 8, 0, [], [], [], reliable=False, note=f'Nie udało się bezpiecznie sparsować gracza: {e}')
+
+    def parse_multiplayer_troop_probe(self) -> Optional[DeepTroopRecord]:
+        # In the tested OiM save the second troop begins after a 1-byte pad; it appears to use
+        # 32-bit slot values. Decode only prefix/statistics and mark as probe.
+        player = self.parse_player_troop_record()
+        if not player:
+            return None
+        # find a nearby offset where slot_count=7 and next values look like the static MP profile.
+        start = player.offset + 1000
+        end = player.offset + 4000
+        for off in range(start, min(end, len(self.data)-128)):
+            try:
+                slots = self.i32(off)
+                if slots != 7:
+                    continue
+                p = off + 4 + slots * 4
+                attrs = [self.i32(p+i*4) for i in range(4)]
+                profs = [self.f32(p+16+i*4) for i in range(7)]
+                if all(-1 <= a <= 100 for a in attrs) and all(math.isfinite(x) and -1e6 < x < 1e6 for x in profs):
+                    name = self.db.troops[1].get('name') if len(self.db.troops) > 1 else 'troop 1'
+                    return DeepTroopRecord(1, off, name, 4, slots, attrs, profs, [], reliable=False, note='Wykryty wariant 32-bitowych slotów/paddingu; prefix tylko informacyjnie')
+            except Exception:
+                pass
+        return None
+
+
+    def find_next_troop_prefix(self, start: int, end: int) -> Optional[int]:
+        """Find the next plausible troop record prefix near a known boundary.
+
+        Used only for padding/diagnostics. It accepts both the observed WFaS 32-bit-slot
+        probe layout and the normal 64-bit-slot layout, and returns the first sane offset.
+        """
+        end = min(end, len(self.data) - 128)
+        for off in range(max(0, start), max(0, end)):
+            for width in (8, 4):
+                try:
+                    slots = self.i32(off)
+                    if not (0 <= slots <= 4096):
+                        continue
+                    p = off + 4 + slots * width
+                    attrs = [self.i32(p+i*4) for i in range(4)]
+                    profs = [self.f32(p+16+i*4) for i in range(7)]
+                    if all(-100 <= a <= 1000 for a in attrs) and all(math.isfinite(x) and -1000 <= x <= 5000 for x in profs):
+                        return off
+                except Exception:
+                    pass
+        return None
+
+    def parse_troop_prefix_probes(self, max_probes: int = 80) -> List[DeepTroopRecord]:
+        """Collect conservative troop prefix probes after the player record.
+
+        Full troop records after trp_player use at least one WFaS/OiM variant. Instead of
+        inventing full lengths, this exposes stable prefix statistics at plausible starts.
+        These probes are intentionally read-only unless promoted to offset-backed nodes.
+        """
+        player = self.parse_player_troop_record()
+        if not player:
+            return []
+        # Full player end: inventory/equipment plus face keys, renamed, optional names, class_no.
+        p = player.equipped[-1].offset + 8 if player.equipped else player.offset
+        try:
+            p += 32
+            renamed = self.i32(p); p += 4
+            if renamed:
+                for _ in range(2):
+                    ln = self.i32(p)
+                    if ln < 0 or ln > 10000:
+                        raise ValueError('bad renamed player string')
+                    p += 4 + ln
+            p += 4
+        except Exception:
+            pass
+        out: List[DeepTroopRecord] = []
+        idx = 1
+        scan_pos = p
+        while idx < len(self.db.troops) and len(out) < max_probes and scan_pos < len(self.data) - 128:
+            start = self.find_next_troop_prefix(scan_pos, scan_pos + 512)
+            if start is None:
+                break
+            best = None
+            for width in (8, 4):
+                try:
+                    slots = self.i32(start)
+                    pp = start + 4 + slots * width
+                    attrs = [self.i32(pp+i*4) for i in range(4)]; pp += 16
+                    profs = [self.f32(pp+i*4) for i in range(7)]; pp += 28
+                    if all(-100 <= a <= 1000 for a in attrs) and all(math.isfinite(x) and -1000 <= x <= 5000 for x in profs):
+                        name = self.db.troops[idx].get('name') if idx < len(self.db.troops) else f'troop {idx}'
+                        best = DeepTroopRecord(idx, start, name, width, slots, attrs, profs, [], reliable=False, note='prefix probe: slots/attrs/proficiencies only; full WFaS record length not assumed')
+                        break
+                except Exception:
+                    pass
+            if not best:
+                scan_pos = start + 1
+                continue
+            out.append(best)
+            # Move forward by a conservative prefix size, not by guessed full record length.
+            scan_pos = start + 4 + max(0, best.slots_count) * best.slots_width + 16 + 28
+            idx += 1
+        return out
+
+    def item_name(self, kind_id: int) -> str:
+        if 0 <= kind_id < len(self.db.items):
+            it = self.db.items[kind_id]
+            return f"{it.get('name') or it.get('ident')} [{kind_id}]"
+        if kind_id < 0:
+            return '<pusty slot>'
+        return f'item_kind_id={kind_id}'
+
+    def scan_summary(self) -> Dict[str, Any]:
+        troop_off = self.find_troop_section()
+        item_candidates = self.find_i32_offsets(len(self.db.items), start=0x100000) if self.db.items else []
+        return {
+            'troop_section_offset': troop_off,
+            'item_count_candidates': item_candidates[:20],
+            'num_troops_expected': len(self.db.troops),
+            'num_items_expected': len(self.db.items),
+        }
 
 # ----------------------------- GUI -----------------------------
 
 class SaveEditorApp(tk.Tk):
     TAB_NAMES = [
         'Header', 'Factions', 'Settlements', 'Oddziały (NPC)', 'Player Party',
-        'Global Variables', 'Quests', 'Game Log', 'Raw Fields'
+        'Global Variables', 'Quests', 'Game Log', 'Deep Scan', 'Raw Fields'
     ]
 
     def __init__(self):
@@ -1250,6 +1761,8 @@ class SaveEditorApp(tk.Tk):
             return [('value','Wartość',220), ('offset','Offset',100), ('details','Szczegóły',800)]
         if tab == 'Quests':
             return [('status','Status',140), ('giver','Zleceniodawca',260), ('offset','Offset',100), ('details','Opis',820)]
+        if tab == 'Deep Scan':
+            return [('value','Wartość',260), ('offset','Offset',110), ('details','Szczegóły / pewność',900)]
         return [('value','Wartość',300), ('details','Szczegóły',700)]
 
     def _make_tree(self, parent: ttk.Frame, columns: List[Tuple[str, str, int]]) -> ttk.Treeview:
@@ -1377,6 +1890,8 @@ class SaveEditorApp(tk.Tk):
             self.populate_quests()
         elif tab == 'Game Log':
             self.populate_game_log()
+        elif tab == 'Deep Scan':
+            self.populate_deep_scan()
         elif tab == 'Raw Fields':
             self.populate_raw_fields()
 
@@ -1633,6 +2148,35 @@ class SaveEditorApp(tk.Tk):
                     n = trp_node.find_child(fld)
                     if n:
                         self._insert(tree, hero_row, fld, ('pole', '', render_value(n,self.db), '', decode_hint(n,self.db)), n)
+                eq = trp_node.find_child('equipped_items')
+                if eq:
+                    eq_root = self._insert(tree, hero_row, 'Założone / equipped', ('ekwipunek', '', '', '', 'itemy aktualnie założone; rozwiń'), eq, open=False)
+                    self._insert_items_under(tree, eq_root, eq)
+                inv = trp_node.find_child('inventory_items')
+                if inv:
+                    inv_root = self._insert(tree, hero_row, 'Ekwipunek / inventory', ('ekwipunek', '', '', '', 'ekwipunek z save; puste sloty pominięte'), inv, open=False)
+                    self._insert_items_under(tree, inv_root, inv)
+
+    def _item_display_name(self, item_node: Node) -> str:
+        item_id = int(item_node.child_value('item_kind_id', -1))
+        if item_id < 0:
+            return 'pusty slot'
+        if 0 <= item_id < len(self.db.items):
+            obj = self.db.items[item_id]
+            return f"{obj.get('name') or obj.get('ident')} [{item_id}]"
+        return f'nieznany item_kind_id={item_id}'
+
+    def _insert_items_under(self, tree: ttk.Treeview, parent: str, items_node: Node):
+        for item in items_node.children:
+            item_id = int(item.child_value('item_kind_id', -1))
+            if item_id < 0:
+                continue
+            flags = item.child_value('item_flags', 0)
+            row = self._insert(tree, parent, self._item_display_name(item), ('item', f'item_kind_id={item_id}', '', '', f'flags={flags} | {item.path}'), item, open=False)
+            for fld in ['item_kind_id', 'item_flags']:
+                n = item.find_child(fld)
+                if n:
+                    self._insert(tree, row, fld, ('pole', '', render_value(n,self.db), '', decode_hint(n,self.db)), n)
 
     def populate_player_party(self):
         tree = self._clear_tree('Player Party')
@@ -1714,6 +2258,88 @@ class SaveEditorApp(tk.Tk):
                 continue
             self._insert(tree, '', path, (n.kind, render_value(n,self.db), off, dec), n)
 
+
+
+    def populate_deep_scan(self):
+        tree = self._clear_tree('Deep Scan')
+        scanner = DeepScanner(self.raw_data, self.db)
+        summary = scanner.scan_summary()
+        root = self._insert(tree, '', 'Status reverse engineeringu', ('', '', 'Sekcje pewne mają offsety; sekcje niepewne są oznaczone jako probe/raw.'), None, open=True)
+        err = self.root_node.meta.get('parse_error','') if self.root_node else ''
+        self._insert(tree, root, 'Pełny parser', ('OK' if self.root_node and self.root_node.meta.get('parse_complete') else 'częściowy', f"0x{self.root_node.meta.get('parse_error_offset', 0):X}" if self.root_node else '', err), None)
+        toff = summary.get('troop_section_offset')
+        self._insert(tree, root, 'Kandydat sekcji troops', (summary.get('num_troops_expected'), f"0x{toff:X}" if toff else '-', 'wykryty przez num_troops + walidację trp_player'), None)
+        self._insert(tree, root, 'Kandydaci num_item_kinds', (summary.get('num_items_expected'), ', '.join(f"0x{x:X}" for x in summary.get('item_count_candidates', [])[:8]), 'kilka wystąpień liczby itemów; pełna granica wymaga dalszej walidacji po troops'), None)
+
+        player = scanner.parse_player_troop_record()
+        deep_grp = self.root_node.find_child('deep_scanned_player_troop') if self.root_node else None
+        if player:
+            pnode = self._insert(tree, '', f'Troop 0 / gracz: {player.name}', (f'lvl={player.level} hp={player.health} gold={player.gold}', f'0x{player.offset:X}', player.note or 'pewny prefix + inventory/equipped'), deep_grp, open=True)
+            # Offset-backed stat leaves from the synthetic deep scan group are editable here.
+            for group_name, label, hint in [
+                ('attributes', 'Atrybuty', 'STR/AGI/INT/CHA; dwuklik na konkretnym polu edytuje'),
+                ('proficiencies', 'Proficiencies', 'one/two/pole/bow/crossbow/throw/firearms; dwuklik edytuje'),
+                ('skills_raw_uint32', 'Skills raw uint32', 'surowe słowa skill bits; edytuj tylko jeśli wiesz co robisz'),
+                ('skills_decoded', 'Skills decoded', 'rozpakowane skille 0..15; edycja zmienia właściwe 4 bity w skills_raw_uint32'),
+            ]:
+                g = deep_grp.find_child(group_name) if deep_grp else None
+                groot = self._insert(tree, pnode, label, ('', '', hint), g, open=False)
+                if g:
+                    for leaf in g.children:
+                        self._insert(tree, groot, leaf.name, (render_value(leaf,self.db), f'0x{leaf.offset:X}', 'edytowalne'), leaf)
+            for fld in ['skill_points','attribute_points','proficiency_points','level','gold','experience','health','faction_id','renamed','class_no']:
+                n = deep_grp.find_child(fld) if deep_grp else None
+                if n:
+                    self._insert(tree, pnode, fld, (render_value(n,self.db), f'0x{n.offset:X}', decode_hint(n,self.db) or 'edytowalne'), n)
+
+            face_nodes = deep_grp.find_child('face_keys') if deep_grp else None
+            if face_nodes:
+                froot = self._insert(tree, pnode, 'Face keys', ('4 x u64', '', 'wygląd twarzy gracza; edytowalne jako surowe u64'), face_nodes, open=False)
+                for leaf in face_nodes.children:
+                    self._insert(tree, froot, leaf.name, (render_value(leaf,self.db), f'0x{leaf.offset:X}', 'edytowalne'), leaf)
+
+            eq_nodes = deep_grp.find_child('equipped_items') if deep_grp else None
+            eqroot = self._insert(tree, pnode, 'Założone / equipped', ('10 slotów', '', 'dwuklik na item edytuje item_kind_id i flags'), eq_nodes, open=False)
+            for i, it in enumerate(player.equipped):
+                item_node = eq_nodes.children[i] if eq_nodes and i < len(eq_nodes.children) else None
+                if it.kind_id >= 0 or i < 10:
+                    row = self._insert(tree, eqroot, f'{i:02d}: {scanner.item_name(it.kind_id)}', (f'flags={it.flags}', f'0x{it.offset:X}', 'dwuklik edytuje; rozwiń, aby edytować osobne pola'), item_node, ('edit_item', item_node) if item_node else None, open=False)
+                    if item_node:
+                        for fld in ['item_kind_id','item_flags']:
+                            n = item_node.find_child(fld)
+                            if n:
+                                self._insert(tree, row, fld, (render_value(n,self.db), f'0x{n.offset:X}', decode_hint(n,self.db) or 'edytowalne'), n)
+            inv_nodes = deep_grp.find_child('inventory_items') if deep_grp else None
+            invroot = self._insert(tree, pnode, 'Ekwipunek / inventory', ('96 slotów', '', 'dwuklik na item edytuje; pokazuję niepuste oraz pierwsze puste sloty'), inv_nodes, open=False)
+            shown = 0
+            for i, it in enumerate(player.inventory):
+                if it.kind_id >= 0 or shown < 12:
+                    item_node = inv_nodes.children[i] if inv_nodes and i < len(inv_nodes.children) else None
+                    row = self._insert(tree, invroot, f'{i:02d}: {scanner.item_name(it.kind_id)}', (f'flags={it.flags}', f'0x{it.offset:X}', 'dwuklik edytuje; rozwiń, aby edytować osobne pola'), item_node, ('edit_item', item_node) if item_node else None, open=False)
+                    if item_node:
+                        for fld in ['item_kind_id','item_flags']:
+                            n = item_node.find_child(fld)
+                            if n:
+                                self._insert(tree, row, fld, (render_value(n,self.db), f'0x{n.offset:X}', decode_hint(n,self.db) or 'edytowalne'), n)
+                    shown += 1
+            if shown < len(player.inventory):
+                self._insert(tree, invroot, '...', ('', '', f'ukryto {len(player.inventory)-shown} pustych/nieistotnych slotów'), None)
+
+        probes = scanner.parse_troop_prefix_probes(max_probes=80)
+        if probes:
+            pr_root = self._insert(tree, '', 'Troop prefix probes po graczu', (len(probes), '', 'read-only: wykryte początki/prefixy, bez pewnego końca rekordu'), None, open=False)
+            for probe in probes:
+                q = self._insert(tree, pr_root, f'{probe.index}: {probe.name}', (f'slots={probe.slots_count}, slot_width={probe.slots_width}', f'0x{probe.offset:X}', probe.note), None, open=False)
+                self._insert(tree, q, 'Atrybuty', (', '.join(map(str, probe.attrs)), '', 'STR/AGI/INT/CHA z prefixu'), None)
+                self._insert(tree, q, 'Proficiencies', (', '.join(f'{x:.1f}' for x in probe.profs), '', 'prefix probe'), None)
+
+        prs = self.root_node.find_child('party_records') if self.root_node else None
+        if prs:
+            pr = self._insert(tree, '', 'Party records', (len(prs.children), '', 'odzyskane po identyfikatorach p_*; stacki mają prawdziwe offsety i są edytowalne'), prs, open=False)
+            known = sum(1 for r in prs.children if r.find_child('party'))
+            self._insert(tree, pr, 'Rozpoznane rekordy party', (known, '', 'settlements/player party/oddziały korzystają z tej grupy'), None)
+
+
     # ---------- editing ----------
 
     def on_tree_double_click(self, event=None):
@@ -1730,6 +2356,10 @@ class SaveEditorApp(tk.Tk):
             self.edit_stack(action[1])
             self.populate_current_tab()
             return
+        if action and action[0] == 'edit_item':
+            self.edit_item(action[1])
+            self.populate_current_tab()
+            return
         n = self.iid_to_node.get(key)
         if not n:
             return
@@ -1737,8 +2367,8 @@ class SaveEditorApp(tk.Tk):
             # Expand/collapse groups rather than silently doing nothing.
             widget.item(iid, open=not widget.item(iid, 'open'))
             return
-        self.edit_node(n)
-        self.populate_all_tabs()
+        if self.edit_node(n):
+            self.populate_current_tab()
 
     def edit_stack(self, st: Node):
         tid, tname, count, wounded, flags = self._stack_values(st)
@@ -1768,18 +2398,69 @@ class SaveEditorApp(tk.Tk):
         e_count.focus_set()
         self.wait_window(top)
 
-    def edit_node(self, n: Node):
+    def edit_item(self, item_node: Node):
+        if not item_node:
+            return
+        kind_n = item_node.find_child('item_kind_id')
+        flags_n = item_node.find_child('item_flags')
+        if not kind_n or not flags_n:
+            messagebox.showinfo('Nieedytowalne', 'Ten item nie ma pewnych offsetów item_kind_id/item_flags.')
+            return
+        kind_id = int(kind_n.value)
+        top = tk.Toplevel(self)
+        top.title(f'Edytuj item: {self._item_display_name(item_node)}')
+        top.transient(self)
+        top.grab_set()
+        ttk.Label(top, text=f'{self._item_display_name(item_node)}\nOffset: 0x{kind_n.offset:X}').grid(row=0, column=0, columnspan=2, padx=10, pady=8, sticky='w')
+        ttk.Label(top, text='item_kind_id:').grid(row=1, column=0, padx=10, pady=4, sticky='e')
+        e_kind = ttk.Entry(top, width=18); e_kind.insert(0, str(kind_n.value)); e_kind.grid(row=1, column=1, padx=10, pady=4, sticky='w')
+        ttk.Label(top, text='item_flags:').grid(row=2, column=0, padx=10, pady=4, sticky='e')
+        e_flags = ttk.Entry(top, width=18); e_flags.insert(0, str(flags_n.value)); e_flags.grid(row=2, column=1, padx=10, pady=4, sticky='w')
+        def ok():
+            try:
+                new_kind = int(e_kind.get().strip(), 0)
+                new_flags = int(e_flags.get().strip(), 0)
+                if new_kind < -1 or new_kind >= max(len(self.db.items) + 1000, 1000):
+                    raise ValueError('item_kind_id wygląda poza zakresem modułu')
+                kind_n.value = new_kind
+                flags_n.value = new_flags
+                top.destroy()
+            except Exception as e:
+                messagebox.showerror('Błąd', str(e), parent=top)
+        btns = ttk.Frame(top); btns.grid(row=3, column=0, columnspan=2, pady=10)
+        ttk.Button(btns, text='OK', command=ok).pack(side='left', padx=4)
+        ttk.Button(btns, text='Anuluj', command=top.destroy).pack(side='left', padx=4)
+        e_kind.focus_set()
+        self.wait_window(top)
+
+    def edit_node(self, n: Node) -> bool:
         if n.children or n.kind == 'raw':
             messagebox.showinfo('Nieedytowalne', 'To pole jest grupą albo surowym blokiem.')
-            return
+            return False
         old = str(n.value)
         txt = simpledialog.askstring('Edytuj pole', f'{n.path}\nTyp: {n.kind}\nOffset: {f"0x{n.offset:X}" if n.offset >= 0 else "?"}\nObecnie: {render_value(n, self.db)}', initialvalue=old, parent=self)
         if txt is None:
-            return
+            return False
         try:
-            n.value = edit_parse(n.kind, txt)
+            new_value = edit_parse(n.kind, txt)
+            if new_value == n.value:
+                return False
+            if n.kind == 'skill4':
+                if not (0 <= int(new_value) <= 15):
+                    raise ValueError('Skill w save jest spakowany w 4 bitach, zakres 0..15')
+                word_node = n.meta.get('word_node')
+                shift = int(n.meta.get('bit_shift', 0))
+                if word_node is None:
+                    raise ValueError('Brak powiązanego słowa skills_raw_uint32')
+                mask = 0xF << shift
+                word_node.value = (int(word_node.value) & ~mask) | ((int(new_value) & 0xF) << shift)
+                n.value = int(new_value)
+                return True
+            n.value = new_value
+            return True
         except Exception as e:
             messagebox.showerror('Błąd wartości', str(e))
+            return False
 
     # ---------- writing ----------
 
@@ -1813,7 +2494,7 @@ class SaveEditorApp(tk.Tk):
         modified: List[Node] = []
         by_offset: Dict[int, Node] = {}
         for n in self.root_node.leaves():
-            if n.kind in ('raw','group') or n.offset < 0:
+            if n.kind in ('raw','group','skill4') or n.offset < 0:
                 continue
             if n.meta.get('original_value') != n.value:
                 # Avoid duplicate heuristic/parsed aliases at same offset. The last chosen value wins.
@@ -1844,6 +2525,16 @@ class SaveEditorApp(tk.Tk):
                     leaf.offset += shift
         return bytes(data)
 
+
+    def _mark_current_data_committed(self, data: bytes) -> None:
+        # After saving, make subsequent saves relative to the new byte stream. This prevents
+        # applying the same splice twice and keeps offsets stable after variable-length strings.
+        self.raw_data = data
+        if self.root_node:
+            for leaf in self.root_node.leaves():
+                if leaf.kind not in ('raw','group'):
+                    leaf.meta['original_value'] = leaf.value
+
     def save_as(self):
         if not self.root_node:
             return
@@ -1854,6 +2545,7 @@ class SaveEditorApp(tk.Tk):
             data = self.rebuild_bytes()
             with open(path, 'wb') as f:
                 f.write(data)
+            self._mark_current_data_committed(data)
             messagebox.showinfo('Zapisano', f'Zapisano {len(data):,} bajtów do:\n{path}')
         except Exception as e:
             messagebox.showerror('Błąd zapisu', str(e))
@@ -1870,7 +2562,7 @@ class SaveEditorApp(tk.Tk):
             data = self.rebuild_bytes()
             with open(self.save_path, 'wb') as f:
                 f.write(data)
-            self.raw_data = data
+            self._mark_current_data_committed(data)
             messagebox.showinfo('Zapisano', f'Nadpisano save. Kopia: {bak}')
         except Exception as e:
             messagebox.showerror('Błąd zapisu', str(e))
@@ -1940,7 +2632,7 @@ DECODE_REPORT = """Co ten edytor dekoduje:
 - globalny stan gry: czas, data, trudność, seed, bieżące menu/misja, log gry;
 - global variables z nazwami z variables.txt;
 - triggery, simple_triggers, questy, info_pages, sites/scenes, map_tracks;
-- frakcje: sloty, macierz relacji frakcja-frakcja, nazwa, kolor, notatki;
+- frakcje: sloty, macierz relacji frakcja-frakcja, nazwa, kolor; w WFaS/OiM wariantowy ogon frakcji jest zachowywany jako raw;
 - party_templates;
 - party_records i party: ID, nazwa, frakcja/właściciel, koordynaty, morale, zachowanie, ikony, listy dołączonych party, notatki, sloty;
 - stacki oddziałów/garnizonów: troop_id -> nazwa z troops.txt, liczba, ranni, flagi;
@@ -1951,6 +2643,7 @@ DECODE_REPORT = """Co ten edytor dekoduje:
 - raw/hex/stringi: cały plik pozostaje dostępny przez offsety i widok heksowy.
 
 Czego nie dekoduje w pełni semantycznie:
+- WFaS/OiM ma warianty party_records i troops; edytor pokazuje pewne pola z offsetami, a niepewne ogony jako raw/probe;
 - znaczenia wszystkich slotów frakcji/party/troop/quest, bo są zależne od skryptów modułu;
 - bitowego rozpakowania skill bits do 42 skillów w stu procentach bez dodatkowej walidacji silnika;
 - dodawania/usuwania elementów list. Edytor zapisuje istniejącą strukturę i wartości, aby nie popsuć liczników;
